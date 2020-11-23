@@ -78,6 +78,10 @@ func (err *HumanVerificationRequiredError) Unwrap() error {
 
 type Timestamp int64
 
+func NewTimestamp(t time.Time) Timestamp {
+	return Timestamp(t.Unix())
+}
+
 func (t Timestamp) Time() time.Time {
 	return time.Unix(int64(t), 0)
 }
