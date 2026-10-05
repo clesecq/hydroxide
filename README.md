@@ -298,7 +298,7 @@ to reach it. Publish them on `127.0.0.1` only, unless you also set up TLS.
 This project is [casually maintained]: pull requests are welcome, but the
 maintainer is busy with lots of other things and will be slow to respond.
 
-Also see [CONTRIBUTING.md].
+For the changes specific to this fork, open an issue or a pull request here.
 
 ## License
 
