@@ -52,8 +52,18 @@ func (mbox *mailbox) Name() string {
 }
 
 func (mbox *mailbox) Info() (*imap.MailboxInfo, error) {
+	// System mailboxes cannot have children, folders can
+	var attr string
+	if isSystemLabel(mbox.label) {
+		attr = imap.NoInferiorsAttr
+	} else if mbox.u.hasChildren(mbox.name) {
+		attr = imap.HasChildrenAttr
+	} else {
+		attr = imap.HasNoChildrenAttr
+	}
+
 	return &imap.MailboxInfo{
-		Attributes: append([]string{imap.NoInferiorsAttr}, mbox.attrs...),
+		Attributes: append([]string{attr}, mbox.attrs...),
 		Delimiter:  delimiter,
 		Name:       mbox.name,
 	}, nil
@@ -361,15 +371,15 @@ func (mbox *mailbox) matchMessage(seqNum, uid uint32, msg *protonmail.Message, c
 
 	flags := make(map[string]bool)
 	for _, flag := range mbox.fetchFlags(msg) {
-		flags[flag] = true
+		flags[imap.CanonicalFlag(flag)] = true
 	}
 	for _, f := range c.WithFlags {
-		if !flags[f] {
+		if !flags[imap.CanonicalFlag(f)] {
 			return false
 		}
 	}
 	for _, f := range c.WithoutFlags {
-		if flags[f] {
+		if flags[imap.CanonicalFlag(f)] {
 			return false
 		}
 	}
@@ -689,7 +699,7 @@ func (mbox *mailbox) CopyMessages(uid bool, seqSet *imap.SeqSet, destName string
 		return err
 	}
 
-	dest := mbox.u.getMailbox(destName)
+	dest := mbox.u.lookupMailbox(destName)
 	if dest == nil {
 		return imapbackend.ErrNoSuchMailbox
 	}
@@ -710,7 +720,7 @@ func (mbox *mailbox) MoveMessages(uid bool, seqSet *imap.SeqSet, destName string
 		return err
 	}
 
-	dest := mbox.u.getMailbox(destName)
+	dest := mbox.u.lookupMailbox(destName)
 	if dest == nil {
 		return imapbackend.ErrNoSuchMailbox
 	}

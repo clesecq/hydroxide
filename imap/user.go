@@ -1,6 +1,7 @@
 package imap
 
 import (
+	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -148,6 +149,24 @@ func labelNameToFlag(s string) string {
 	return sb.String()
 }
 
+// folderName returns the mailbox name of a folder. Sub-folders are separated
+// from their parent folder by the hierarchy delimiter, e.g. "Parent/Child".
+func folderName(label *protonmail.Label) string {
+	if label.Path != "" {
+		return label.Path
+	}
+	return label.Name
+}
+
+func isSystemLabel(labelID string) bool {
+	for _, data := range systemMailboxes {
+		if data.label == labelID {
+			return true
+		}
+	}
+	return false
+}
+
 func (u *user) initMailboxes() error {
 	u.Lock()
 	defer u.Unlock()
@@ -166,28 +185,13 @@ func (u *user) initMailboxes() error {
 		u.flags[data.label] = data.name
 	}
 
-	labels, err := u.c.ListLabels()
+	labels, err := u.c.ListLabels(protonmail.LabelMessage, protonmail.LabelFolder)
 	if err != nil {
 		return err
 	}
 
-	for _, label := range labels {
-		if label.Exclusive == 1 {
-			if _, ok := u.mailboxes[label.ID]; ok {
-				continue
-			}
-
-			u.mailboxes[label.ID], err = newMailbox(label.Name, label.ID, nil, u)
-			if err != nil {
-				return err
-			}
-		} else {
-			if _, ok := u.flags[label.ID]; ok {
-				continue
-			}
-
-			u.flags[label.ID] = labelNameToFlag(label.Name)
-		}
+	if _, err := u.updateLabels(labels); err != nil {
+		return err
 	}
 
 	counts, err := u.c.CountMessages("")
@@ -202,6 +206,85 @@ func (u *user) initMailboxes() error {
 		}
 	}
 
+	return nil
+}
+
+// updateLabels updates mailboxes and flags to match the user's labels: folders
+// become mailboxes, other labels become flags. It returns the mailboxes that
+// have been added. The caller must hold the user lock.
+func (u *user) updateLabels(labels []*protonmail.Label) ([]*mailbox, error) {
+	var added []*mailbox
+	seen := make(map[string]struct{}, len(labels))
+	for _, label := range labels {
+		if isSystemLabel(label.ID) {
+			continue
+		}
+		seen[label.ID] = struct{}{}
+
+		if label.IsFolder() {
+			delete(u.flags, label.ID)
+
+			name := folderName(label)
+			if mbox, ok := u.mailboxes[label.ID]; ok && mbox.name == name {
+				continue
+			}
+
+			// New or renamed folder
+			mbox, err := newMailbox(name, label.ID, nil, u)
+			if err != nil {
+				return added, err
+			}
+			u.mailboxes[label.ID] = mbox
+			added = append(added, mbox)
+		} else {
+			delete(u.mailboxes, label.ID)
+			u.flags[label.ID] = labelNameToFlag(label.Name)
+		}
+	}
+
+	for labelID := range u.mailboxes {
+		if _, ok := seen[labelID]; !ok && !isSystemLabel(labelID) {
+			delete(u.mailboxes, labelID)
+		}
+	}
+	for labelID := range u.flags {
+		if _, ok := seen[labelID]; !ok && !isSystemLabel(labelID) {
+			delete(u.flags, labelID)
+		}
+	}
+
+	return added, nil
+}
+
+// refreshLabels fetches the user's labels and updates mailboxes and flags.
+func (u *user) refreshLabels() error {
+	labels, err := u.c.ListLabels(protonmail.LabelMessage, protonmail.LabelFolder)
+	if err != nil {
+		return err
+	}
+
+	u.Lock()
+	added, err := u.updateLabels(labels)
+	u.Unlock()
+	if err != nil || len(added) == 0 {
+		return err
+	}
+
+	counts, err := u.c.CountMessages("")
+	if err != nil {
+		return err
+	}
+
+	for _, mbox := range added {
+		for _, count := range counts {
+			if count.LabelID == mbox.label {
+				mbox.Lock()
+				mbox.total = count.Total
+				mbox.unread = count.Unread
+				mbox.Unlock()
+			}
+		}
+	}
 	return nil
 }
 
@@ -238,8 +321,35 @@ func (u *user) getMailbox(name string) *mailbox {
 	return nil
 }
 
+func (u *user) hasChildren(name string) bool {
+	u.Lock()
+	defer u.Unlock()
+
+	prefix := name + delimiter
+	for _, mbox := range u.mailboxes {
+		if strings.HasPrefix(mbox.name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// lookupMailbox is like getMailbox, but if the mailbox doesn't exist it
+// fetches labels again: the folder may have been created since the last event.
+func (u *user) lookupMailbox(name string) *mailbox {
+	if mbox := u.getMailbox(name); mbox != nil {
+		return mbox
+	}
+
+	if err := u.refreshLabels(); err != nil {
+		log.Printf("cannot refresh labels: %v", err)
+		return nil
+	}
+	return u.getMailbox(name)
+}
+
 func (u *user) GetMailbox(name string) (imapbackend.Mailbox, error) {
-	mbox := u.getMailbox(name)
+	mbox := u.lookupMailbox(name)
 	if mbox == nil {
 		return nil, imapbackend.ErrNoSuchMailbox
 	}
@@ -251,15 +361,69 @@ func (u *user) getFlag(name string) string {
 	defer u.Unlock()
 
 	for label, flag := range u.flags {
-		if flag == name {
+		if strings.EqualFold(flag, name) {
 			return label
 		}
 	}
 	return ""
 }
 
+// folderColor is the color of folders created via IMAP.
+const folderColor = "#f66"
+
 func (u *user) CreateMailbox(name string) error {
-	return errNotYetImplemented // TODO
+	name = strings.TrimSuffix(name, delimiter)
+	if name == "" {
+		return errors.New("invalid mailbox name")
+	}
+	if u.lookupMailbox(name) != nil {
+		return imapbackend.ErrMailboxAlreadyExists
+	}
+
+	leaf := name
+	var parentID string
+	if i := strings.LastIndex(name, delimiter); i >= 0 {
+		parentName := name[:i]
+		leaf = name[i+1:]
+
+		parent := u.getMailbox(parentName)
+		if parent == nil {
+			// Create superior hierarchical names, as suggested by RFC 3501
+			if err := u.CreateMailbox(parentName); err != nil {
+				return err
+			}
+			if parent = u.getMailbox(parentName); parent == nil {
+				return imapbackend.ErrNoSuchMailbox
+			}
+		}
+		if isSystemLabel(parent.label) {
+			return errors.New("cannot create a folder inside a system mailbox")
+		}
+		parentID = parent.label
+	}
+	if leaf == "" {
+		return errors.New("invalid mailbox name")
+	}
+
+	label, err := u.c.CreateLabel(&protonmail.CreateLabelReq{
+		Name:     leaf,
+		Color:    folderColor,
+		Type:     protonmail.LabelFolder,
+		ParentID: parentID,
+	})
+	if err != nil {
+		return err
+	}
+
+	u.Lock()
+	defer u.Unlock()
+
+	mbox, err := newMailbox(name, label.ID, nil, u)
+	if err != nil {
+		return err
+	}
+	u.mailboxes[label.ID] = mbox
+	return nil
 }
 
 func (u *user) DeleteMailbox(name string) error {
@@ -327,6 +491,15 @@ func (u *user) receiveEvents(updates chan<- imapbackend.Update, events <-chan *p
 				log.Printf("cannot reinitialize mailboxes: %v", err)
 			}
 		} else {
+			if len(event.Labels) > 0 {
+				// A folder may have been created, renamed or deleted:
+				// handle that before messages are added to it
+				log.Println("Received label events, refreshing labels")
+				if err := u.refreshLabels(); err != nil {
+					log.Printf("cannot refresh labels: %v", err)
+				}
+			}
+
 			for _, eventMessage := range event.Messages {
 				switch eventMessage.Action {
 				case protonmail.EventCreate:
