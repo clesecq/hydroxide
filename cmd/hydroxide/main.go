@@ -61,6 +61,10 @@ Options for "auth":
 
 Environment variables:
 	HYDROXIDE_BRIDGE_PASS	Don't prompt for the bridge password, use this variable instead
+	HYDROXIDE_PASSWORD	Unattended "auth login": use this as the login password instead of prompting
+	HYDROXIDE_MAILBOX_PASSWORD	Unattended "auth login": use this as the mailbox password instead of prompting
+	HYDROXIDE_TOTP	Unattended "auth login": use this as the 2FA code instead of prompting
+	HYDROXIDE_BRIDGE_PASSWORD	Unattended "auth login": store the session under this bridge password (base64 of 32 random bytes) instead of generating one
 	HYDROXIDE_FETCHMAIL_SMTP_PASS	Don't prompt for the fetchmail outbound SMTP relay password, use this variable instead (unrelated to HYDROXIDE_BRIDGE_PASS)
 `
 

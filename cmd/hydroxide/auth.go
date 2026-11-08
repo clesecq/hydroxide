@@ -14,6 +14,7 @@ import (
 	"github.com/emersion/hydroxide/auth"
 	"github.com/emersion/hydroxide/captcha"
 	"github.com/emersion/hydroxide/protonmail"
+	"golang.org/x/term"
 )
 
 func runAuth(args []string) {
@@ -97,11 +98,11 @@ func runAuthLogout(username string) {
 	fmt.Printf("Logged out user: %v\n", username)
 }
 
-func runAuthLogin(username string, captchaOpts captcha.Options) {
-	// Make sure Ctrl+C tears down the CAPTCHA server cleanly.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
+func runAuthLogin(username string) {
+	secretKey, err := configuredBridgePassword()
+	if err != nil {
+		log.Fatal(err)
+	}
 	c := newClient()
 
 	pass, err := askPass("Password")
@@ -110,7 +111,32 @@ func runAuthLogin(username string, captchaOpts captcha.Options) {
 	}
 	loginPassword := string(pass)
 
-	a, err := captcha.Authenticate(ctx, c, username, loginPassword, captchaOpts)
+	authInfo, err := c.AuthInfo(username)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	a, err := c.Auth(username, loginPassword, authInfo, nil)
+	var humanVerifErr *protonmail.HumanVerificationRequiredError
+	if errors.As(err, &humanVerifErr) {
+		// Unattended (HYDROXIDE_PASSWORD set) without a terminal: nobody can open
+		// the challenge, so fail instead of printing its URL and waiting on stdin.
+		if os.Getenv("HYDROXIDE_PASSWORD") != "" && !term.IsTerminal(int(os.Stdin.Fd())) {
+			log.Fatal("Proton requires human verification, which needs an interactive terminal: run hydroxide auth in a terminal")
+		}
+		q := make(url.Values)
+		q.Set("methods", strings.Join(humanVerifErr.Details.Methods, ","))
+		q.Set("token", humanVerifErr.Details.Token)
+
+		log.Print("Human verification required.")
+		log.Print("Please open the following URL and press Enter once the challenge has been completed:")
+		log.Print("https://verify.proton.me/?" + q.Encode())
+
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Scan()
+
+		a, err = c.Auth(username, loginPassword, authInfo, &humanVerifErr.Details)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -120,10 +146,10 @@ func runAuthLogin(username string, captchaOpts captcha.Options) {
 			log.Fatal("Only TOTP is supported as a 2FA method")
 		}
 
-		scanner := bufio.NewScanner(os.Stdin)
-		fmt.Printf("2FA TOTP code: ")
-		scanner.Scan()
-		code := scanner.Text()
+		code, err := configuredTOTP()
+		if err != nil {
+			log.Fatal(err)
+		}
 
 		scope, err := c.AuthTOTP(code)
 		if err != nil {
@@ -165,9 +191,13 @@ func runAuthLogin(username string, captchaOpts captcha.Options) {
 		log.Fatal(err)
 	}
 
-	secretKey, bridgePassword, err := auth.GeneratePassword()
-	if err != nil {
-		log.Fatal(err)
+	// No configured bridge password: generate one and print it, as always.
+	var bridgePassword string
+	if secretKey == nil {
+		secretKey, bridgePassword, err = auth.GeneratePassword()
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	err = auth.EncryptAndSave(&auth.CachedAuth{
@@ -180,5 +210,9 @@ func runAuthLogin(username string, captchaOpts captcha.Options) {
 		log.Fatal(err)
 	}
 
-	fmt.Println("Bridge password:", bridgePassword)
+	if bridgePassword != "" {
+		fmt.Println("Bridge password:", bridgePassword)
+	} else {
+		fmt.Println("Authentication saved using the configured bridge password.")
+	}
 }

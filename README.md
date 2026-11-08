@@ -56,6 +56,12 @@ run on a server.
 > * [Alexbob0/hydroxide](https://github.com/Alexbob0/hydroxide) (`proton-folders`
 >   branch): IMAP shows Proton folders as mailboxes, picks up folders created,
 >   renamed or deleted after login, and supports `CREATE` for folders.
+> * Upstream pull requests: [emersion/hydroxide#359](https://codeberg.org/emersion/hydroxide/pulls/359)
+>   (unattended `auth login` through `HYDROXIDE_PASSWORD`, `HYDROXIDE_MAILBOX_PASSWORD`,
+>   `HYDROXIDE_TOTP` and `HYDROXIDE_BRIDGE_PASSWORD`) and
+>   [#357](https://codeberg.org/emersion/hydroxide/pulls/357) (event pages are
+>   fetched without waiting for a poll interval). Human verification uses
+>   upstream's `verify.proton.me` prompt.
 
 hydroxide supports CardDAV, CalDAV, IMAP and SMTP.
 

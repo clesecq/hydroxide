@@ -75,6 +75,9 @@ func newClient() *protonmail.Client {
 }
 
 func askPass(prompt string) ([]byte, error) {
+	if password, ok := configuredPassword(prompt); ok {
+		return []byte(password), nil
+	}
 	f := os.Stdin
 	if !term.IsTerminal(int(f.Fd())) {
 		// This can happen if stdin is used for piping data
