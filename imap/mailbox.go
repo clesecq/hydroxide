@@ -2,6 +2,7 @@ package imap
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/emersion/go-imap"
 	imapbackend "github.com/emersion/go-imap/backend"
+	"github.com/emersion/go-message/mail"
 
 	"github.com/emersion/hydroxide/imap/database"
 	"github.com/emersion/hydroxide/protonmail"
@@ -28,7 +30,6 @@ type mailbox struct {
 
 	initialized   bool
 	total, unread int
-	deleted       map[string]struct{}
 }
 
 func newMailbox(name string, label string, attrs []string, u *user) (*mailbox, error) {
@@ -38,12 +39,11 @@ func newMailbox(name string, label string, attrs []string, u *user) (*mailbox, e
 	}
 
 	return &mailbox{
-		name:    name,
-		label:   label,
-		attrs:   attrs,
-		u:       u,
-		db:      mboxDB,
-		deleted: make(map[string]struct{}),
+		name:  name,
+		label: label,
+		attrs: attrs,
+		u:     u,
+		db:    mboxDB,
 	}, nil
 }
 
@@ -88,7 +88,11 @@ func (mbox *mailbox) Status(items []imap.StatusItem) (*imap.MailboxStatus, error
 			}
 			status.UidNext = uidNext
 		case imap.StatusUidValidity:
-			status.UidValidity = 1
+			uidValidity, err := mbox.db.UidValidity()
+			if err != nil {
+				return nil, err
+			}
+			status.UidValidity = uidValidity
 		case imap.StatusRecent:
 			status.Recent = 0
 		case imap.StatusUnseen:
@@ -110,10 +114,9 @@ func (mbox *mailbox) Check() error {
 func (mbox *mailbox) sync() error {
 	log.Printf("Synchronizing mailbox %v...", mbox.name)
 
-	// TODO: don't do this without incrementing UIDVALIDITY
-	if err := mbox.db.Reset(); err != nil {
-		return err
-	}
+	// Messages already in the local database keep their UID, so that clients
+	// can keep trusting the UIDs they cached; only new messages get one.
+	seen := make(map[string]struct{})
 
 	filter := &protonmail.MessageFilter{
 		PageSize: 150,
@@ -139,8 +142,15 @@ func (mbox *mailbox) sync() error {
 		if err := mbox.db.Sync(page); err != nil {
 			return err
 		}
+		for _, msg := range page {
+			seen[msg.ID] = struct{}{}
+		}
 
 		filter.Page++
+	}
+
+	if err := mbox.db.RemoveExcept(seen); err != nil {
+		return err
 	}
 
 	log.Printf("Synchronizing mailbox %v: done.", mbox.name)
@@ -155,7 +165,6 @@ func (mbox *mailbox) init() error {
 		return nil
 	}
 
-	// TODO: sync only the first time
 	if err := mbox.sync(); err != nil {
 		return err
 	}
@@ -168,8 +177,9 @@ func (mbox *mailbox) reset() error {
 	mbox.Lock()
 	defer mbox.Unlock()
 
+	// The next access synchronizes the mailbox again. Its UIDs are kept.
 	mbox.initialized = false
-	return mbox.db.Reset()
+	return nil
 }
 
 func (mbox *mailbox) fetchFlags(msg *protonmail.Message) []string {
@@ -181,11 +191,11 @@ func (mbox *mailbox) fetchFlags(msg *protonmail.Message) []string {
 		flags = append(flags, imap.AnsweredFlag)
 	}
 
-	mbox.Lock()
-	if _, ok := mbox.deleted[msg.ID]; ok {
+	if deleted, err := mbox.db.IsDeleted(msg.ID); err != nil {
+		log.Printf("cannot read the \\Deleted flag of message %s: %v", msg.ID, err)
+	} else if deleted {
 		flags = append(flags, imap.DeletedFlag)
 	}
-	mbox.Unlock()
 
 	mbox.u.Lock()
 	for _, label := range msg.LabelIDs {
@@ -196,6 +206,41 @@ func (mbox *mailbox) fetchFlags(msg *protonmail.Message) []string {
 	mbox.u.Unlock()
 
 	return flags
+}
+
+// needsHeader reports whether a FETCH asks for something built from the
+// message's header: its envelope or a body section.
+func needsHeader(items []imap.FetchItem) bool {
+	for _, item := range items {
+		switch item {
+		case imap.FetchFlags, imap.FetchUid, imap.FetchInternalDate, imap.FetchRFC822Size, imap.FetchBody, imap.FetchBodyStructure:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// fillReplyTos gets a message's Reply-To addresses, which the message
+// summaries in Proton's listings and events leave out, from the full message,
+// and keeps them in the local database. Without them, a reply goes to the
+// sender rather than to the address the sender asked for: Firefox Relay, for
+// one, takes replies at the Reply-To address it sets. An empty list records a
+// message without Reply-To, so that it isn't asked for again.
+func (mbox *mailbox) fillReplyTos(msg *protonmail.Message) {
+	full, err := mbox.u.c.GetMessage(msg.ID)
+	if err != nil {
+		log.Printf("cannot get the Reply-To of message %s: %v", msg.ID, err)
+		return
+	}
+	replyTos := full.ReplyTos
+	if replyTos == nil {
+		replyTos = []*protonmail.MessageAddress{}
+	}
+	msg.ReplyTos = replyTos
+	if err := mbox.u.db.SetReplyTos(msg.ID, replyTos); err != nil {
+		log.Printf("cannot save the Reply-To of message %s: %v", msg.ID, err)
+	}
 }
 
 func (mbox *mailbox) fetchMessage(isUid bool, id uint32, items []imap.FetchItem) (*imap.Message, error) {
@@ -218,6 +263,10 @@ func (mbox *mailbox) fetchMessage(isUid bool, id uint32, items []imap.FetchItem)
 	msg, err := mbox.u.db.Message(apiID)
 	if err != nil {
 		return nil, err
+	}
+
+	if msg.ReplyTos == nil && needsHeader(items) {
+		mbox.fillReplyTos(msg)
 	}
 
 	fetched := imap.NewMessage(seqNum, items)
@@ -435,27 +484,133 @@ func (mbox *mailbox) SearchMessages(isUID bool, c *imap.SearchCriteria) ([]uint3
 	return results, nil
 }
 
-func (mbox *mailbox) CreateMessage(flags []string, date time.Time, body imap.Literal) (err error) {
+func (mbox *mailbox) CreateMessage(flags []string, date time.Time, body imap.Literal) error {
+	_, err := mbox.createMessage(flags, date, body)
+	return err
+}
+
+// createMessage appends a message and returns its API ID, or "" when it was
+// accepted without one being known.
+func (mbox *mailbox) createMessage(flags []string, date time.Time, body imap.Literal) (apiID string, err error) {
 	defer func() {
 		if err != nil {
 			log.Printf("Cannot append message to mailbox %q: %v", mbox.name, err)
 		}
 	}()
 
+	if mbox.label == protonmail.LabelSent {
+		return mbox.acknowledgeSentCopy(body)
+	}
+
 	if mbox.label != protonmail.LabelDraft {
-		return errors.New("cannot create messages outside the Drafts mailbox")
+		return "", errors.New("cannot create messages outside the Drafts and Sent mailboxes")
 	}
 
 	if err := mbox.init(); err != nil {
-		return err
+		return "", err
 	}
 
-	_, err = createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, body)
+	msg, err := createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, body)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	return mbox.Poll()
+	return msg.ID, mbox.Poll()
+}
+
+// CreateMessageUid appends a message like CreateMessage, and also returns
+// the mailbox's UIDVALIDITY and the UID the message got, for the APPENDUID
+// response code (UIDPLUS, RFC 4315). The UID is 0 when it isn't known.
+func (mbox *mailbox) CreateMessageUid(flags []string, date time.Time, body imap.Literal) (uidValidity, uid uint32, err error) {
+	apiID, err := mbox.createMessage(flags, date, body)
+	if err != nil {
+		return 0, 0, err
+	}
+	if apiID == "" {
+		return 0, 0, nil
+	}
+
+	// Proton's event for the message may not have come with the first poll.
+	_, uid, err = mbox.db.FromApiID(apiID)
+	for i := 0; err == database.ErrNotFound && i < 2; i++ {
+		time.Sleep(time.Second)
+		mbox.Poll()
+		_, uid, err = mbox.db.FromApiID(apiID)
+	}
+	if err == database.ErrNotFound {
+		log.Printf("message %s appended to %v isn't listed there yet: no APPENDUID", apiID, mbox.name)
+		return 0, 0, nil
+	} else if err != nil {
+		return 0, 0, err
+	}
+	uidValidity, err = mbox.db.UidValidity()
+	if err != nil {
+		return 0, 0, err
+	}
+	return uidValidity, uid, nil
+}
+
+// acknowledgeSentCopy handles a client saving a copy of a sent message in the
+// Sent mailbox. Messages sent through hydroxide's SMTP server are already in
+// Proton's Sent folder, with the Message-Id stored as their ExternalID, so the
+// copy is accepted without creating a duplicate. A message that Proton doesn't
+// know as sent is refused, rather than silently dropped. It returns the API ID
+// of the message in Sent, or "" when the copy was accepted without knowing it.
+func (mbox *mailbox) acknowledgeSentCopy(body imap.Literal) (string, error) {
+	mr, err := mail.CreateReader(body)
+	if err != nil {
+		return "", err
+	}
+	defer mr.Close()
+
+	msgID, err := mr.Header.MessageID()
+	if err != nil {
+		return "", fmt.Errorf("cannot parse Message-Id: %v", err)
+	}
+	if msgID == "" {
+		return "", errors.New("cannot match message without Message-Id to a sent message")
+	}
+
+	// Find the message itself, checking its Message-ID when Proton returns it,
+	// so that its UID can be given back to the client.
+	apiID := ""
+	msgs, err := mbox.u.c.FindMessagesByExternalID(msgID)
+	if err != nil {
+		log.Printf("cannot look up sent message <%s>: %v", msgID, err)
+	}
+	for _, m := range msgs {
+		if hasLabel(m, protonmail.LabelSent) {
+			apiID = m.ID
+			break
+		}
+	}
+
+	if apiID == "" {
+		// As before: accept the copy if Proton counts such a message in Sent.
+		// This also finds it when more messages share its Message-ID than the
+		// lookup above returns.
+		total, msgs, err := mbox.u.c.ListMessages(&protonmail.MessageFilter{
+			Label:      protonmail.LabelSent,
+			ExternalID: msgID,
+			Limit:      1,
+		})
+		if err != nil {
+			return "", err
+		}
+		if total == 0 {
+			return "", fmt.Errorf("no message with Message-Id <%s> in Proton's Sent folder", msgID)
+		}
+		if len(msgs) == 1 && msgs[0] != nil && strings.Trim(msgs[0].ExternalID, "<>") == msgID {
+			apiID = msgs[0].ID
+		} else {
+			log.Printf("sent copy <%s> accepted, but its message in Sent wasn't found: no APPENDUID", msgID)
+		}
+	}
+
+	if err := mbox.init(); err != nil {
+		return "", err
+	}
+	return apiID, mbox.Poll()
 }
 
 func (mbox *mailbox) fromSeqSet(isUID bool, seqSet *imap.SeqSet) ([]string, error) {
@@ -500,18 +655,7 @@ func (mbox *mailbox) UpdateMessagesFlags(uid bool, seqSet *imap.SeqSet, op imap.
 			}
 		case imap.DeletedFlag:
 			// TODO: send updates
-			mbox.Lock()
-			switch op {
-			case imap.SetFlags, imap.AddFlags:
-				for _, apiID := range apiIDs {
-					mbox.deleted[apiID] = struct{}{}
-				}
-			case imap.RemoveFlags:
-				for _, apiID := range apiIDs {
-					delete(mbox.deleted, apiID)
-				}
-			}
-			mbox.Unlock()
+			err = mbox.db.MarkDeleted(apiIDs, op != imap.RemoveFlags)
 		case imap.DraftFlag:
 			// No-op
 		default:
@@ -580,28 +724,78 @@ func (mbox *mailbox) MoveMessages(uid bool, seqSet *imap.SeqSet, destName string
 	return mbox.Poll()
 }
 
+// Expunge removes the messages flagged \Deleted from the mailbox. In Trash
+// they are deleted for good; in Starred, which is a label in Proton, they
+// lose that label; anywhere else they are moved to Trash, where they can
+// still be recovered.
 func (mbox *mailbox) Expunge() error {
 	if err := mbox.init(); err != nil {
 		return err
 	}
 
-	mbox.Lock()
-	if len(mbox.deleted) == 0 {
-		mbox.Unlock()
-		return nil // Nothing to do
+	apiIDs, err := mbox.db.Deleted()
+	if err != nil {
+		return err
 	}
+	return mbox.expunge(apiIDs)
+}
 
-	apiIDs := make([]string, 0, len(mbox.deleted))
-
-	for apiID := range mbox.deleted {
-		apiIDs = append(apiIDs, apiID)
-	}
-	mbox.Unlock()
-
-	if err := mbox.u.c.DeleteMessages(apiIDs); err != nil {
+// UidExpunge expunges the messages flagged \Deleted among those whose UID is
+// in seqSet (UID EXPUNGE, from the UIDPLUS extension).
+func (mbox *mailbox) UidExpunge(seqSet *imap.SeqSet) error {
+	if err := mbox.init(); err != nil {
 		return err
 	}
 
+	deleted, err := mbox.db.Deleted()
+	if err != nil {
+		return err
+	}
+	inSet, err := mbox.fromSeqSet(true, seqSet)
+	if err != nil {
+		return err
+	}
+	wanted := make(map[string]struct{}, len(inSet))
+	for _, apiID := range inSet {
+		wanted[apiID] = struct{}{}
+	}
+
+	var apiIDs []string
+	for _, apiID := range deleted {
+		if _, ok := wanted[apiID]; ok {
+			apiIDs = append(apiIDs, apiID)
+		}
+	}
+	return mbox.expunge(apiIDs)
+}
+
+func (mbox *mailbox) expunge(apiIDs []string) error {
+	if len(apiIDs) == 0 {
+		return nil // Nothing to do
+	}
+
+	var err error
+	switch mbox.label {
+	case protonmail.LabelTrash:
+		log.Printf("Expunging %v messages from %v: deleting them for good", len(apiIDs), mbox.name)
+		err = mbox.u.c.DeleteMessages(apiIDs)
+	case protonmail.LabelStarred:
+		log.Printf("Expunging %v messages from %v: removing the label", len(apiIDs), mbox.name)
+		err = mbox.u.c.UnlabelMessages(mbox.label, apiIDs)
+	default:
+		log.Printf("Expunging %v messages from %v: moving them to Trash", len(apiIDs), mbox.name)
+		err = mbox.u.c.LabelMessages(protonmail.LabelTrash, apiIDs)
+	}
+	if err != nil {
+		log.Printf("Cannot expunge messages from %v: %v", mbox.name, err)
+		return err
+	}
+
+	// The \Deleted marks stay until Proton's events take the messages out of
+	// the mailbox: until then the messages are still listed here, and
+	// clearing the marks would show them again as if never deleted. If Proton
+	// accepted the request but left a message in place, the next expunge
+	// tries again.
 	return mbox.Poll()
 }
 

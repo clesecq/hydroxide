@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -196,7 +198,33 @@ func (c *Client) ListMessages(filter *MessageFilter) (total int, messages []*Mes
 		v.Set("ExternalID", filter.ExternalID)
 	}
 
-	req, err := c.newRequest(http.MethodGet, "/messages?"+v.Encode(), nil)
+	// Listing a folder (what IMAP mailbox syncs do) goes to Proton's current
+	// address: the older one can keep listing messages that have left the
+	// folder. Other searches stay on the older address, whose filters are
+	// known to work.
+	if filter.Label != "" && filter.ExternalID == "" && filter.Conversation == "" {
+		v4 := url.Values{}
+		for k, vals := range v {
+			v4[k] = vals
+		}
+		v4.Set("LabelID", filter.Label)
+
+		total, messages, err := c.listMessages("/mail/v4/messages?" + v4.Encode())
+		if err == nil {
+			offset := filter.Page * filter.PageSize
+			err = checkMessageList(total, offset, messages)
+		}
+		if err == nil {
+			return total, messages, nil
+		}
+		log.Printf("cannot list messages with the /mail/v4 address, using the older one: %v", err)
+	}
+
+	return c.listMessages("/messages?" + v.Encode())
+}
+
+func (c *Client) listMessages(path string) (total int, messages []*Message, err error) {
+	req, err := c.newRequest(http.MethodGet, path, nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -213,6 +241,21 @@ func (c *Client) ListMessages(filter *MessageFilter) (total int, messages []*Mes
 	return respData.Total, respData.Messages, nil
 }
 
+// checkMessageList checks that a page of a message list looks like what
+// hydroxide expects, so that an answer in another format is not taken for
+// an empty folder.
+func checkMessageList(total, offset int, messages []*Message) error {
+	if len(messages) == 0 && offset < total {
+		return fmt.Errorf("no messages in a page that should have some (total %v, offset %v)", total, offset)
+	}
+	for _, msg := range messages {
+		if msg == nil || msg.ID == "" || len(msg.LabelIDs) == 0 {
+			return errors.New("a listed message has no ID or no labels")
+		}
+	}
+	return nil
+}
+
 type MessageCount struct {
 	LabelID string
 	Total   int
@@ -224,7 +267,19 @@ func (c *Client) CountMessages(address string) ([]*MessageCount, error) {
 	if address != "" {
 		v.Set("Address", address)
 	}
-	req, err := c.newRequest(http.MethodGet, "/messages/count?"+v.Encode(), nil)
+	counts, err := c.countMessages("/mail/v4/messages/count?" + v.Encode())
+	if err == nil && len(counts) == 0 {
+		err = errors.New("no counts in the answer")
+	}
+	if err == nil {
+		return counts, nil
+	}
+	log.Printf("cannot count messages with the /mail/v4 address, using the older one: %v", err)
+	return c.countMessages("/messages/count?" + v.Encode())
+}
+
+func (c *Client) countMessages(path string) ([]*MessageCount, error) {
+	req, err := c.newRequest(http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -240,8 +295,61 @@ func (c *Client) CountMessages(address string) ([]*MessageCount, error) {
 	return respData.Counts, nil
 }
 
+// FindMessagesByExternalID returns the messages whose Message-ID (ExternalID)
+// is id, looked up with Proton's current address and, when that finds none,
+// with the older one. Only messages carrying that ExternalID are returned,
+// so that a filter an address ignores can't bring in other messages; except
+// that when the older address answers with exactly one message and leaves its
+// ExternalID out, that message is returned, as hydroxide used to trust it.
+func (c *Client) FindMessagesByExternalID(id string) ([]*Message, error) {
+	v := url.Values{}
+	v.Set("ExternalID", id)
+	v.Set("Limit", "10")
+
+	matching := func(msgs []*Message) []*Message {
+		var l []*Message
+		for _, m := range msgs {
+			if m != nil && strings.Trim(m.ExternalID, "<>") == id {
+				l = append(l, m)
+			}
+		}
+		return l
+	}
+
+	_, msgs, err := c.listMessages("/mail/v4/messages?" + v.Encode())
+	if err != nil {
+		log.Printf("cannot look up <%s> with the /mail/v4 address, using the older one: %v", id, err)
+	} else if l := matching(msgs); len(l) > 0 {
+		return l, nil
+	}
+
+	total, msgs, err := c.listMessages("/messages?" + v.Encode())
+	if err != nil {
+		return nil, err
+	}
+	if l := matching(msgs); len(l) > 0 {
+		return l, nil
+	}
+	if total == 1 && len(msgs) == 1 && msgs[0].ExternalID == "" {
+		return msgs, nil
+	}
+	return nil, nil
+}
+
 func (c *Client) GetMessage(id string) (*Message, error) {
-	req, err := c.newRequest(http.MethodGet, "/messages/"+id, nil)
+	msg, err := c.getMessage("/mail/v4/messages/" + id)
+	if err == nil && (msg == nil || msg.ID != id) {
+		err = errors.New("the answer holds no such message")
+	}
+	if err == nil {
+		return msg, nil
+	}
+	log.Printf("cannot get message %s with the /mail/v4 address, using the older one: %v", id, err)
+	return c.getMessage("/messages/" + id)
+}
+
+func (c *Client) getMessage(path string) (*Message, error) {
+	req, err := c.newRequest(http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -308,17 +416,63 @@ func (c *Client) UpdateDraftMessage(msg *Message) (*Message, error) {
 	return respData.Message, nil
 }
 
+// codeMessageDoesNotExist is Proton's answer for a message it doesn't have,
+// even though it may still list it in a folder.
+const codeMessageDoesNotExist = 2501
+
+// doMessagesBatch sends a request acting on several messages. Proton answers
+// it with one response per message, and can refuse some messages while the
+// request as a whole succeeds: those refusals are returned as an error,
+// except for messages Proton says don't exist, which are only logged.
+func (c *Client) doMessagesBatch(req *http.Request) error {
+	var respData struct {
+		resp
+		Responses []struct {
+			ID       string
+			Response resp
+		}
+	}
+	if err := c.doJSON(req, &respData); err != nil {
+		return err
+	}
+
+	var failed, missing []string
+	var firstErr error
+	for _, r := range respData.Responses {
+		if err := r.Response.Err(); err != nil {
+			if r.Response.Code == codeMessageDoesNotExist {
+				// Nothing left to act on: not worth failing the request,
+				// which would leave a client retrying it forever.
+				missing = append(missing, r.ID)
+				continue
+			}
+			failed = append(failed, r.ID)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if len(missing) > 0 {
+		log.Printf("%v %v: skipped %v of %v messages that Proton says don't exist: %v", req.Method, req.URL.Path, len(missing), len(respData.Responses), strings.Join(missing, ", "))
+	}
+	if len(failed) > 0 {
+		err := fmt.Errorf("%v %v: refused for %v of %v messages (%v), first error: %v", req.Method, req.URL.Path, len(failed), len(respData.Responses), strings.Join(failed, ", "), firstErr)
+		log.Print(err)
+		return err
+	}
+	return nil
+}
+
 func (c *Client) doMessages(action string, ids []string) error {
 	reqData := struct {
 		IDs []string
 	}{ids}
-	req, err := c.newJSONRequest(http.MethodPut, "/messages/"+action, &reqData)
+	req, err := c.newJSONRequest(http.MethodPut, "/mail/v4/messages/"+action, &reqData)
 	if err != nil {
 		return err
 	}
 
-	// TODO: the response contains one response per message
-	return c.doJSON(req, nil)
+	return c.doMessagesBatch(req)
 }
 
 func (c *Client) MarkMessagesRead(ids []string) error {
@@ -342,13 +496,12 @@ func (c *Client) LabelMessages(labelID string, ids []string) error {
 		LabelID string
 		IDs     []string
 	}{labelID, ids}
-	req, err := c.newJSONRequest(http.MethodPut, "/messages/label", &reqData)
+	req, err := c.newJSONRequest(http.MethodPut, "/mail/v4/messages/label", &reqData)
 	if err != nil {
 		return err
 	}
 
-	// TODO: the response contains one response per message
-	return c.doJSON(req, nil)
+	return c.doMessagesBatch(req)
 }
 
 func (c *Client) UnlabelMessages(labelID string, ids []string) error {
@@ -356,13 +509,12 @@ func (c *Client) UnlabelMessages(labelID string, ids []string) error {
 		LabelID string
 		IDs     []string
 	}{labelID, ids}
-	req, err := c.newJSONRequest(http.MethodPut, "/messages/unlabel", &reqData)
+	req, err := c.newJSONRequest(http.MethodPut, "/mail/v4/messages/unlabel", &reqData)
 	if err != nil {
 		return err
 	}
 
-	// TODO: the response contains one response per message
-	return c.doJSON(req, nil)
+	return c.doMessagesBatch(req)
 }
 
 type MessageKeyPacket struct {
