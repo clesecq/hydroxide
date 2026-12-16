@@ -53,6 +53,9 @@ run on a server.
 >   fixes (UIDs and the `\Deleted` flag survive reconnects, `UID EXPUNGE`,
 >   `APPENDUID`, sent copies appended to Sent, `Reply-To`) and Proton's
 >   `/mail/v4` API addresses for batch actions, folders and messages.
+> * [Alexbob0/hydroxide](https://github.com/Alexbob0/hydroxide) (`proton-folders`
+>   branch): IMAP shows Proton folders as mailboxes, picks up folders created,
+>   renamed or deleted after login, and supports `CREATE` for folders.
 
 hydroxide supports CardDAV, CalDAV, IMAP and SMTP.
 
