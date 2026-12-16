@@ -2,31 +2,21 @@ package main
 
 import (
 	"bufio"
-	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
-	"os/signal"
-	"syscall"
-	"time"
+	"strings"
 
 	"github.com/emersion/hydroxide/auth"
-	"github.com/emersion/hydroxide/captcha"
 	"github.com/emersion/hydroxide/protonmail"
 	"golang.org/x/term"
 )
 
 func runAuth(args []string) {
 	authCmd := flag.NewFlagSet("auth", flag.ExitOnError)
-	var captchaMode, captchaListen string
-	var captchaTimeout time.Duration
-	var noOpenBrowser bool
-	authCmd.StringVar(&captchaMode, "captcha-mode", string(captcha.ModeBrowser), "CAPTCHA behavior: browser, manual or disabled")
-	authCmd.StringVar(&captchaListen, "captcha-listen", captcha.DefaultListenAddr, "Local CAPTCHA callback address")
-	authCmd.DurationVar(&captchaTimeout, "captcha-timeout", captcha.DefaultTimeout, "Maximum time to wait for the CAPTCHA to be completed")
-	authCmd.BoolVar(&noOpenBrowser, "no-open-browser", false, "Print the CAPTCHA URL without trying to launch a browser")
-	captchaEndpoint := authCmd.String("captcha-endpoint", protonmail.CaptchaEndpoint, "API host serving the CAPTCHA challenge")
 	authCmd.Parse(args)
 
 	switch authCmd.Arg(0) {
@@ -45,26 +35,11 @@ func runAuth(args []string) {
 	case "logout":
 		runAuthLogout(authCmd.Arg(1))
 	case "login":
-		// Accept options after the subcommand too, e.g.
-		// "hydroxide auth login -captcha-mode manual <username>"
-		authCmd.Parse(authCmd.Args()[1:])
-		protonmail.CaptchaEndpoint = *captchaEndpoint
-		username := authCmd.Arg(0)
+		username := authCmd.Arg(1)
 		if username == "" {
-			log.Fatal("usage: hydroxide auth login [options...] <username>")
+			log.Fatal("usage: hydroxide auth login <username>")
 		}
-
-		mode, err := captcha.ParseMode(captchaMode)
-		if err != nil {
-			log.Fatal(err)
-		}
-		runAuthLogin(username, captcha.Options{
-			Mode:        mode,
-			ListenAddr:  captchaListen,
-			Timeout:     captchaTimeout,
-			OpenBrowser: !noOpenBrowser,
-			Output:      os.Stderr,
-		})
+		runAuthLogin(username)
 	default:
 		log.Fatal("usage: hydroxide auth <command>")
 	}

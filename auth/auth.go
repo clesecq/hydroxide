@@ -129,8 +129,9 @@ func authenticate(c *protonmail.Client, cachedAuth *CachedAuth, username string)
 			return nil, 0, fmt.Errorf("cannot re-authenticate: failed to get auth info: %v", err)
 		}
 
-		auth, err = c.Auth(username, cachedAuth.LoginPassword, authInfo)
-		if apiErr, ok := err.(*protonmail.APIError); ok && apiErr.IsHumanVerificationRequired() {
+		auth, err = c.Auth(username, cachedAuth.LoginPassword, authInfo, nil)
+		var humanVerifErr *protonmail.HumanVerificationRequiredError
+		if errors.As(err, &humanVerifErr) {
 			// Human verification can't be completed from a background
 			// session: it needs a browser and a human.
 			return nil, 0, fmt.Errorf("cannot re-authenticate: Proton requires human verification, please run `hydroxide auth login %v` again", username)

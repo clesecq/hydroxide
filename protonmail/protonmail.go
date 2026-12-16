@@ -26,8 +26,10 @@ type resp struct {
 }
 
 func (r *resp) Err() error {
+	// Details alone doesn't make a response an error: only report one when the
+	// API actually returned an error message.
 	rawErr := r.RawAPIError
-	if rawErr == nil {
+	if rawErr == nil || rawErr.Message == "" {
 		return nil
 	}
 
@@ -136,7 +138,7 @@ func (c *Client) newJSONRequest(method, path string, body interface{}) (*http.Re
 	}
 
 	if c.Debug {
-		log.Print(string(b))
+		log.Print(string(redactJSON(b)))
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -236,7 +238,7 @@ func (c *Client) doJSON(req *http.Request, respData interface{}) error {
 
 	if c.Debug {
 		log.Printf("<< %v %v", req.Method, req.URL.Path)
-		log.Printf("%#v", respData)
+		log.Printf("%s", redactValueOf(respData))
 	}
 
 	if maybeError, ok := respData.(maybeError); ok {

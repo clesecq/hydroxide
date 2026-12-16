@@ -45,20 +45,6 @@ AUTH COMMANDS
 	logout:      Log out of a Proton account
 	status:      View all logged in accounts
 
-Options for "auth":
-	-captcha-mode browser|manual|disabled
-		How to complete Proton's human verification challenge when it is
-		requested, defaults to browser
-	-captcha-listen 127.0.0.1:8765
-		Address of the local, loopback-only CAPTCHA helper server
-	-captcha-timeout 10m
-		Maximum time to wait for the challenge to be completed
-	-no-open-browser
-		Print the CAPTCHA URL instead of trying to launch a browser
-	-captcha-endpoint https://mail-api.proton.me
-		API host serving the CAPTCHA challenge. It must serve both
-		/core/v4/captcha and the widget's assets under /captcha/v1/assets/
-
 Environment variables:
 	HYDROXIDE_BRIDGE_PASS	Don't prompt for the bridge password, use this variable instead
 	HYDROXIDE_PASSWORD	Unattended "auth login": use this as the login password instead of prompting
