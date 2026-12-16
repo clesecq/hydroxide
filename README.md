@@ -49,6 +49,10 @@ run on a server.
 >   mailbox, the MIME tree is walked to find the body and attachments (inline
 >   patches from `git format-patch --inline` are kept), and the sender address
 >   is matched case-insensitively. Rate-limited API requests are retried.
+> * [kelno/hydroxide](https://github.com/kelno/hydroxide) (more patches): IMAP
+>   fixes (UIDs and the `\Deleted` flag survive reconnects, `UID EXPUNGE`,
+>   `APPENDUID`, sent copies appended to Sent, `Reply-To`) and Proton's
+>   `/mail/v4` API addresses for batch actions, folders and messages.
 
 hydroxide supports CardDAV, CalDAV, IMAP and SMTP.
 
