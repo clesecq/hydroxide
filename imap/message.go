@@ -15,6 +15,7 @@ import (
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
 
+	"github.com/emersion/hydroxide/imap/database"
 	"github.com/emersion/hydroxide/protonmail"
 )
 
@@ -91,19 +92,32 @@ func imapAddressList(addresses []*protonmail.MessageAddress) []*imap.Address {
 	return l
 }
 
-func fetchEnvelope(msg *protonmail.Message) *imap.Envelope {
-	return &imap.Envelope{
+// formatMsgIDs formats Message-IDs as a header value: "<a@b> <c@d>".
+func formatMsgIDs(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	return "<" + strings.Join(ids, "> <") + ">"
+}
+
+// fetchEnvelope builds a message's envelope. threading is the draft's
+// threading headers, nil for a message without them.
+func fetchEnvelope(msg *protonmail.Message, threading *database.Threading) *imap.Envelope {
+	env := &imap.Envelope{
 		Date:    msg.Time.Time(),
 		Subject: msg.Subject,
 		From:    []*imap.Address{imapAddress(msg.Sender)},
 		// TODO: Sender
-		To:      imapAddressList(msg.ToList),
-		Cc:      imapAddressList(msg.CCList),
-		Bcc:     imapAddressList(msg.BCCList),
-		ReplyTo: imapAddressList(msg.ReplyTos),
-		// TODO: InReplyTo
+		To:        imapAddressList(msg.ToList),
+		Cc:        imapAddressList(msg.CCList),
+		Bcc:       imapAddressList(msg.BCCList),
+		ReplyTo:   imapAddressList(msg.ReplyTos),
 		MessageId: messageID(msg),
 	}
+	if threading != nil {
+		env.InReplyTo = formatMsgIDs(threading.InReplyTo)
+	}
+	return env
 }
 
 func msgBoundary(msg *protonmail.Message) string {
@@ -239,7 +253,9 @@ func mailAddressList(addresses []*protonmail.MessageAddress) []*mail.Address {
 	return l
 }
 
-func messageHeader(msg *protonmail.Message) message.Header {
+// messageHeader builds a message's header. threading is the draft's
+// threading headers, nil for a message without them.
+func messageHeader(msg *protonmail.Message, threading *database.Threading) message.Header {
 	typeParams := map[string]string{"boundary": msgBoundary(msg)}
 
 	var h mail.Header
@@ -259,18 +275,25 @@ func messageHeader(msg *protonmail.Message) message.Header {
 	if len(msg.BCCList) > 0 {
 		h.SetAddressList("Bcc", mailAddressList(msg.BCCList))
 	}
-	// TODO: In-Reply-To
+	if threading != nil {
+		if len(threading.InReplyTo) > 0 {
+			h.SetMsgIDList("In-Reply-To", threading.InReplyTo)
+		}
+		if len(threading.References) > 0 {
+			h.SetMsgIDList("References", threading.References)
+		}
+	}
 	h.Set("Message-Id", fmt.Sprintf("<%s>", messageID(msg)))
 	return h.Header
 }
 
-func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.BodySectionName) (imap.Literal, error) {
+func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, threading *database.Threading, section *imap.BodySectionName) (imap.Literal, error) {
 	// TODO: section.Peek
 
 	b := new(bytes.Buffer)
 
 	if len(section.Path) == 0 {
-		w, err := message.CreateWriter(b, messageHeader(msg))
+		w, err := message.CreateWriter(b, messageHeader(msg, threading))
 		if err != nil {
 			return nil, err
 		}
@@ -395,13 +418,26 @@ func (mbox *mailbox) fetchBodySection(msg *protonmail.Message, section *imap.Bod
 	return l, nil
 }
 
-func createMessage(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, r io.Reader) (*protonmail.Message, error) {
-	// Parse the incoming MIME message header
-	mr, err := mail.CreateReader(r)
+// draftThreading returns the Message-IDs in a draft's In-Reply-To and
+// References, or nil when it has neither.
+func draftThreading(h mail.Header) *database.Threading {
+	inReplyTo, err := h.MsgIDList("In-Reply-To")
 	if err != nil {
-		return nil, err
+		log.Printf("cannot parse the draft's In-Reply-To: %v", err)
 	}
+	refs, err := h.MsgIDList("References")
+	if err != nil {
+		log.Printf("cannot parse the draft's References: %v", err)
+	}
+	if len(inReplyTo) == 0 && len(refs) == 0 {
+		return nil
+	}
+	return &database.Threading{InReplyTo: inReplyTo, References: refs}
+}
 
+// createMessage creates a draft from a message a client appended to Drafts,
+// as a reply to its parent when Proton has it.
+func createMessage(c *protonmail.Client, u *protonmail.User, privateKeys openpgp.EntityList, addrs []*protonmail.Address, mr *mail.Reader) (*protonmail.Message, error) {
 	msg, err := draftMessageFromHeader(mr.Header)
 	if err != nil {
 		return nil, err
@@ -424,8 +460,19 @@ func createMessage(c *protonmail.Client, u *protonmail.User, privateKeys openpgp
 		return nil, err
 	}
 
-	// TODO: parentID from In-Reply-To
-	msg, err = c.CreateDraftMessage(msg, "")
+	// With a parent, Proton shows the draft as a reply, and gives it
+	// In-Reply-To and References when it is sent, whichever client sends it.
+	parentID := c.FindParent(mr.Header, "draft")
+	draft := msg
+	msg, err = c.CreateDraftMessage(draft, parentID)
+	var apiErr *protonmail.APIError
+	if err != nil && parentID != "" && errors.As(err, &apiErr) {
+		// Before drafts had parents, none was refused for one: save it as
+		// before rather than lose it, losing only its thread. Only on Proton's
+		// own refusal: after a network error the draft may exist already.
+		log.Printf("draft: Proton refused it as a reply to message %s (%v), so it is saved without its parent", parentID, err)
+		msg, err = c.CreateDraftMessage(draft, "")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot create draft message: %v", err)
 	}

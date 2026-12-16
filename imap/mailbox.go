@@ -10,6 +10,7 @@ import (
 
 	"github.com/emersion/go-imap"
 	imapbackend "github.com/emersion/go-imap/backend"
+	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
 
 	"github.com/emersion/hydroxide/imap/database"
@@ -253,6 +254,17 @@ func (mbox *mailbox) fillReplyTos(msg *protonmail.Message) {
 	}
 }
 
+// threading returns the threading headers recorded for a draft appended
+// through hydroxide, or nil.
+func (mbox *mailbox) threading(apiID string) *database.Threading {
+	t, err := mbox.u.db.Threading(apiID)
+	if err != nil {
+		log.Printf("cannot read the threading headers of message %s: %v", apiID, err)
+		return nil
+	}
+	return t
+}
+
 func (mbox *mailbox) fetchMessage(isUid bool, id uint32, items []imap.FetchItem) (*imap.Message, error) {
 	var apiID string
 	var err error
@@ -275,15 +287,19 @@ func (mbox *mailbox) fetchMessage(isUid bool, id uint32, items []imap.FetchItem)
 		return nil, err
 	}
 
-	if msg.ReplyTos == nil && needsHeader(items) {
-		mbox.fillReplyTos(msg)
+	var threading *database.Threading
+	if needsHeader(items) {
+		if msg.ReplyTos == nil {
+			mbox.fillReplyTos(msg)
+		}
+		threading = mbox.threading(apiID)
 	}
 
 	fetched := imap.NewMessage(seqNum, items)
 	for _, item := range items {
 		switch item {
 		case imap.FetchEnvelope:
-			fetched.Envelope = fetchEnvelope(msg)
+			fetched.Envelope = fetchEnvelope(msg, threading)
 		case imap.FetchBody, imap.FetchBodyStructure:
 			bs, err := mbox.fetchBodyStructure(msg, item == imap.FetchBodyStructure)
 			if err != nil {
@@ -304,7 +320,7 @@ func (mbox *mailbox) fetchMessage(isUid bool, id uint32, items []imap.FetchItem)
 				break
 			}
 
-			l, err := mbox.fetchBodySection(msg, section)
+			l, err := mbox.fetchBodySection(msg, threading, section)
 			if err != nil {
 				return nil, err
 			}
@@ -361,6 +377,17 @@ func matchString(s, substr string) bool {
 	return strings.Contains(strings.ToLower(s), strings.ToLower(substr))
 }
 
+// headerText returns a header field's value with its encoded words (RFC 2047)
+// decoded, as a search compares it: a name or subject outside ASCII is
+// encoded in the header, so a search for it would otherwise match nothing.
+func headerText(fields message.HeaderFields) string {
+	text, err := fields.Text()
+	if err != nil {
+		return fields.Value()
+	}
+	return text
+}
+
 func (mbox *mailbox) matchMessage(seqNum, uid uint32, msg *protonmail.Message, c *imap.SearchCriteria) bool {
 	if c.SeqNum != nil && !c.SeqNum.Contains(seqNum) {
 		return false
@@ -410,12 +437,22 @@ func (mbox *mailbox) matchMessage(seqNum, uid uint32, msg *protonmail.Message, c
 		return false
 	}
 
-	h := messageHeader(msg)
+	var h message.Header
+	if len(c.Header) > 0 {
+		// Read the threading record only for a search on it: this runs inside
+		// SearchMessages' read transaction, and every nested one is a risk
+		// (bbolt can deadlock a writer remapping the file between them).
+		var threading *database.Threading
+		if len(c.Header.Values("In-Reply-To")) > 0 || len(c.Header.Values("References")) > 0 {
+			threading = mbox.threading(msg.ID)
+		}
+		h = messageHeader(msg, threading)
+	}
 	for key, wantValues := range c.Header {
 		fields := h.FieldsByKey(key)
 		var values []string
 		for fields.Next() {
-			values = append(values, fields.Value())
+			values = append(values, headerText(fields))
 		}
 
 		for _, wantValue := range wantValues {
@@ -520,9 +557,22 @@ func (mbox *mailbox) createMessage(flags []string, date time.Time, body imap.Lit
 		return "", err
 	}
 
-	msg, err := createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, body)
+	mr, err := mail.CreateReader(body)
 	if err != nil {
 		return "", err
+	}
+	defer mr.Close()
+
+	msg, err := createMessage(mbox.u.c, mbox.u.u, mbox.u.privateKeys, mbox.u.addrs, mr)
+	if err != nil {
+		return "", err
+	}
+
+	// Kept before the poll, so the draft is served with them from the start.
+	if threading := draftThreading(mr.Header); threading != nil {
+		if err := mbox.u.db.SetThreading(msg.ID, threading); err != nil {
+			log.Printf("cannot save the threading headers of draft %s: %v", msg.ID, err)
+		}
 	}
 
 	return msg.ID, mbox.Poll()

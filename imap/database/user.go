@@ -18,7 +18,52 @@ var (
 	messagesBucket    = []byte("messages")
 	uidValidityBucket = []byte("uidvalidity")
 	deletedBucket     = []byte("deleted")
+	threadingBucket   = []byte("threading")
 )
+
+// Threading holds the Message-IDs in the In-Reply-To and References a client
+// gave a draft it appended. Proton keeps a draft's parent but doesn't give
+// these back, so they are kept here to serve the draft as it was saved.
+type Threading struct {
+	InReplyTo  []string `json:",omitempty"`
+	References []string `json:",omitempty"`
+}
+
+// SetThreading records a message's threading headers. They live apart from
+// the message's own record, which Proton's events and resyncs rewrite, and
+// may come before it.
+func (u *User) SetThreading(apiID string, t *Threading) error {
+	v, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	return u.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(threadingBucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(apiID), v)
+	})
+}
+
+// Threading returns a message's threading headers, or nil when none were
+// recorded.
+func (u *User) Threading(apiID string) (*Threading, error) {
+	var t *Threading
+	err := u.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(threadingBucket)
+		if b == nil {
+			return nil
+		}
+		v := b.Get([]byte(apiID))
+		if v == nil {
+			return nil
+		}
+		t = &Threading{}
+		return json.Unmarshal(v, t)
+	})
+	return t, err
+}
 
 func userMessage(b *bolt.Bucket, apiID string) (*protonmail.Message, error) {
 	k := []byte(apiID)
@@ -221,6 +266,12 @@ func (u *User) UpdateMessage(apiID string, update *protonmail.EventMessageUpdate
 func (u *User) DeleteMessage(apiID string) (seqNums map[string]uint32, err error) {
 	seqNums = make(map[string]uint32)
 	err = u.db.Update(func(tx *bolt.Tx) error {
+		if threading := tx.Bucket(threadingBucket); threading != nil {
+			if err := threading.Delete([]byte(apiID)); err != nil {
+				return err
+			}
+		}
+
 		messages := tx.Bucket(messagesBucket)
 		if messages == nil {
 			return nil

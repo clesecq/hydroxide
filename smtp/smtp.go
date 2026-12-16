@@ -194,16 +194,9 @@ func replyParent(c *protonmail.Client, addr *protonmail.Address, h mail.Header) 
 	// The API supports a single parent
 	parent := inReplyTo[0]
 
-	_, msgs, err := c.ListMessages(&protonmail.MessageFilter{
-		Limit:      1,
-		ExternalID: parent,
-		AddressID:  addr.ID,
-	})
-	if err != nil {
-		return "", false, err
-	}
-	if len(msgs) > 0 {
-		return msgs[0].ID, false, nil
+	// Looks at In-Reply-To then References, in all of the account's addresses.
+	if id := c.FindParent(h, "sending"); id != "" {
+		return id, false, nil
 	}
 
 	refs, err := h.MsgIDList("References")
