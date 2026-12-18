@@ -778,8 +778,12 @@ func (mbox *mailbox) MoveMessages(uid bool, seqSet *imap.SeqSet, destName string
 	if err := mbox.u.c.LabelMessages(dest.label, apiIDs); err != nil {
 		return err
 	}
-	if err := mbox.u.c.UnlabelMessages(mbox.label, apiIDs); err != nil {
-		return err
+	// All Mail is virtual: Proton refuses to remove its label ([2011]), and
+	// applying the destination label already takes the message out of a folder.
+	if mbox.label != protonmail.LabelAllMail {
+		if err := mbox.u.c.UnlabelMessages(mbox.label, apiIDs); err != nil {
+			return err
+		}
 	}
 	return mbox.Poll()
 }
